@@ -276,7 +276,7 @@ type connectionResult struct {
 	APIURL               string   `json:"api_url,omitempty"`
 }
 
-func diagnosticClient(timeout time.Duration) *http.Client {
+func noRedirectClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
@@ -348,7 +348,7 @@ func checkImage(ctx context.Context, base, key string) connectionResult {
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
-	client := diagnosticClient(150 * time.Second)
+	client := noRedirectClient(150 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return networkResult(err)
@@ -377,14 +377,14 @@ func checkImage(ctx context.Context, base, key string) connectionResult {
 		if err != nil {
 			return connectionResult{Level: "error", Message: "服务返回的图片编码无效"}
 		}
-		mime := http.DetectContentType(data)
-		if mime == "image/png" || mime == "image/jpeg" || mime == "image/webp" {
+		mime, err := validateImage(data)
+		if err == nil {
 			return connectionResult{OK: true, Level: "success", Message: "测试生图成功，使用模型：" + model + "。", Model: model, Image: "data:" + mime + ";base64," + result.Data[0].B64JSON}
 		}
-		return connectionResult{Level: "error", Message: "服务返回的数据不是支持的图片格式"}
+		return connectionResult{Level: "error", Message: "图片损坏、尺寸过大或格式不支持，请检查服务商返回的图片"}
 	}
 	if result.Data[0].URL != "" {
-		return connectionResult{OK: true, Level: "success", Message: "图片接口已返回图片链接，使用模型：" + model + "。可以返回 Codex 正式生图。", Model: model}
+		return connectionResult{Level: "warning", Message: "图片接口已返回链接，使用模型：" + model + "。配置页未下载验证图片，正式生图时会校验文件内容。", Model: model}
 	}
 	return connectionResult{Level: "error", Message: "图片接口未返回图片数据"}
 }

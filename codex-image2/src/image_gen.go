@@ -18,12 +18,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
 const (
-	defaultAPIURL  = "https://apinebula.ai/v1"
+	defaultAPIURL  = "https://apinebula.cc/v1"
 	defaultModel   = "gpt-image-2"
 	preferredModel = "gpt-image-2.5"
 	defaultSize    = "1024x1024"
@@ -143,11 +142,15 @@ func outputPaths(out, outDir, prompt string, n int) []string {
 }
 
 func checkOutputs(paths []string, force bool) error {
-	if force {
-		return nil
-	}
 	for _, path := range paths {
-		if _, err := os.Stat(path); err == nil {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("could not check output: %w", err)
+		}
+		if !force || !info.Mode().IsRegular() {
 			return fmt.Errorf("refusing to overwrite existing file: %s", path)
 		}
 	}
@@ -163,25 +166,26 @@ func doRequest(client *http.Client, makeRequest func() (*http.Request, error), m
 		}
 		resp, err := client.Do(req)
 		if err == nil {
-			body, readErr := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if readErr != nil {
-				return nil, errors.New("could not read API response")
-			}
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				defer resp.Body.Close()
+				body, readErr := io.ReadAll(resp.Body)
+				if readErr != nil {
+					return nil, errors.New("could not read API response; check provider history before resubmitting")
+				}
 				return body, nil
 			}
+			resp.Body.Close()
 			last = fmt.Sprintf("API request failed with HTTP %d", resp.StatusCode)
-			if !retryable[resp.StatusCode] || attempt == maxAttempts {
+			if !retryable[resp.StatusCode] {
 				return nil, errors.New(last)
 			}
 		} else {
 			last = "API request failed: network error or timeout"
-			if attempt == maxAttempts {
-				return nil, errors.New(last)
-			}
 		}
-		time.Sleep(time.Duration(750*(1<<(attempt-1))) * time.Millisecond)
+		if attempt == maxAttempts {
+			return nil, fmt.Errorf("%s after %d attempt(s); check provider history before resubmitting to avoid duplicate charges", last, attempt)
+		}
+		time.Sleep(750 * time.Millisecond << min(attempt-1, 5))
 	}
 	return nil, errors.New(last)
 }
@@ -195,13 +199,14 @@ func decodeResponse(raw []byte, client *http.Client) ([][]byte, error) {
 		return nil, errors.New("API response contains no image data")
 	}
 	images := make([][]byte, 0, len(result.Data))
-	for _, item := range result.Data {
+	for i, item := range result.Data {
+		var data []byte
+		var err error
 		if item.B64JSON != "" {
-			data, err := base64.StdEncoding.DecodeString(item.B64JSON)
+			data, err = base64.StdEncoding.DecodeString(item.B64JSON)
 			if err != nil {
 				return nil, errors.New("API returned invalid base64 image data")
 			}
-			images = append(images, data)
 		} else if item.URL != "" {
 			if _, err := url.ParseRequestURI(item.URL); err != nil {
 				return nil, errors.New("API returned an invalid image URL")
@@ -213,20 +218,23 @@ func decodeResponse(raw []byte, client *http.Client) ([][]byte, error) {
 				}
 				return nil, errors.New("could not download image URL")
 			}
-			data, err := io.ReadAll(resp.Body)
+			data, err = io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if err != nil {
 				return nil, errors.New("could not read downloaded image")
 			}
-			images = append(images, data)
 		} else {
 			return nil, errors.New("API image entry contains neither b64_json nor url")
 		}
+		if _, err := validateImage(data); err != nil {
+			return nil, fmt.Errorf("image %d: %w", i+1, err)
+		}
+		images = append(images, data)
 	}
 	return images, nil
 }
 
-func saveImages(images [][]byte, paths []string) ([]string, error) {
+func saveImages(images [][]byte, paths []string, force bool) ([]string, error) {
 	if len(images) != len(paths) {
 		return nil, fmt.Errorf("API returned %d image(s), expected %d", len(images), len(paths))
 	}
@@ -235,7 +243,17 @@ func saveImages(images [][]byte, paths []string) ([]string, error) {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return nil, fmt.Errorf("could not create output directory: %w", err)
 		}
-		if err := os.WriteFile(path, images[i], 0644); err != nil {
+		// Another invocation may have created the file since checkOutputs.
+		flags := os.O_CREATE | os.O_WRONLY | os.O_EXCL
+		if force {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		}
+		f, err := os.OpenFile(path, flags, 0644)
+		if err != nil {
+			return nil, fmt.Errorf("could not open output: %w", err)
+		}
+		_, err = f.Write(images[i])
+		if err = errors.Join(err, f.Close()); err != nil {
 			return nil, fmt.Errorf("could not write output: %w", err)
 		}
 		abs[i], _ = filepath.Abs(path)
@@ -248,6 +266,10 @@ func generate(prompt, out string, args commonArgs) (map[string]any, error) {
 		return nil, err
 	}
 	paths := outputPaths(out, args.outDir, prompt, args.n)
+	return generateTo(prompt, paths, args)
+}
+
+func generateTo(prompt string, paths []string, args commonArgs) (map[string]any, error) {
 	if err := checkOutputs(paths, args.force); err != nil {
 		return nil, err
 	}
@@ -264,8 +286,7 @@ func generate(prompt, out string, args commonArgs) (map[string]any, error) {
 	}
 	key := config.APIKey
 	body, _ := json.Marshal(payload)
-	client := &http.Client{Timeout: args.timeout}
-	raw, err := doRequest(client, func() (*http.Request, error) {
+	raw, err := doRequest(noRedirectClient(args.timeout), func() (*http.Request, error) {
 		req, err := http.NewRequest(http.MethodPost, ep, bytes.NewReader(body))
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+key)
@@ -276,15 +297,7 @@ func generate(prompt, out string, args commonArgs) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	images, err := decodeResponse(raw, client)
-	if err != nil {
-		return nil, err
-	}
-	outputs, err := saveImages(images, paths)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"model": args.model, "size": args.size, "quality": args.quality, "outputs": outputs}, nil
+	return finishImages(raw, paths, args)
 }
 
 func edit(prompt string, imagePaths []string, mask, out string, args commonArgs) (map[string]any, error) {
@@ -353,8 +366,7 @@ func edit(prompt string, imagePaths []string, mask, out string, args commonArgs)
 	writer.Close()
 	contentType := writer.FormDataContentType()
 	data := append([]byte(nil), body.Bytes()...)
-	client := &http.Client{Timeout: args.timeout}
-	raw, err := doRequest(client, func() (*http.Request, error) {
+	raw, err := doRequest(noRedirectClient(args.timeout), func() (*http.Request, error) {
 		req, err := http.NewRequest(http.MethodPost, ep, bytes.NewReader(data))
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+key)
@@ -365,11 +377,16 @@ func edit(prompt string, imagePaths []string, mask, out string, args commonArgs)
 	if err != nil {
 		return nil, err
 	}
-	images, err := decodeResponse(raw, client)
+	return finishImages(raw, paths, args)
+}
+
+func finishImages(raw []byte, paths []string, args commonArgs) (map[string]any, error) {
+	// Downloads can follow CDN redirects, but a paid POST must never be replayed by a redirect.
+	images, err := decodeResponse(raw, &http.Client{Timeout: args.timeout})
 	if err != nil {
 		return nil, err
 	}
-	outputs, err := saveImages(images, paths)
+	outputs, err := saveImages(images, paths, args.force)
 	if err != nil {
 		return nil, err
 	}
@@ -393,10 +410,40 @@ func parseCommon(fs *flag.FlagSet, argv []string, args *commonArgs) error {
 	fs.StringVar(&args.outDir, "out-dir", defaultOutDir, "default output directory")
 	fs.BoolVar(&args.force, "force", false, "overwrite existing outputs")
 	fs.BoolVar(&args.dryRun, "dry-run", false, "validate without network access")
-	fs.IntVar(&args.maxAttempts, "max-attempts", 3, "maximum attempts")
+	fs.IntVar(&args.maxAttempts, "max-attempts", 1, "maximum attempts (retries may incur duplicate charges)")
 	fs.Float64Var(&timeout, "timeout", 150, "request timeout in seconds")
+	// flag.Parse accepts a following option as a string value, e.g. --out --dry-run.
+	seenDryRun := false
+	for i, token := range argv {
+		if !strings.HasPrefix(token, "-") {
+			continue
+		}
+		name, _, inline := strings.Cut(strings.TrimLeft(token, "-"), "=")
+		if name == "dry-run" {
+			if seenDryRun {
+				return errors.New("specify --dry-run only once")
+			}
+			seenDryRun = true
+		}
+		if inline {
+			continue
+		}
+		opt := fs.Lookup(name)
+		if opt == nil {
+			continue
+		}
+		if b, ok := opt.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(argv) && strings.HasPrefix(argv[i+1], "-") {
+			return fmt.Errorf("missing value for --%s (use --%s=value for a value starting with '-')", opt.Name, opt.Name)
+		}
+	}
 	if err := fs.Parse(argv); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("unexpected positional argument; use named options only")
 	}
 	args.timeout = time.Duration(timeout * float64(time.Second))
 	return nil
@@ -493,70 +540,23 @@ func runBatch(argv []string) error {
 	if err := scanner.Err(); err != nil || len(jobs) == 0 {
 		return errors.New("batch input contains no valid jobs")
 	}
-	type result struct {
-		Index int            `json:"index"`
-		OK    bool           `json:"ok"`
-		Data  map[string]any `json:"data,omitempty"`
-		Error string         `json:"error,omitempty"`
+	plans, err := planBatch(jobs, args)
+	if err != nil {
+		return err
 	}
-	results := make([]result, len(jobs))
-	queue := make(chan int)
-	var wg sync.WaitGroup
-	var failed bool
-	var mu sync.Mutex
-	for range concurrency {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for index := range queue {
-				job := jobs[index]
-				jobArgs := args
-				if job.Model != "" {
-					jobArgs.model = job.Model
-				}
-				if job.Size != "" {
-					jobArgs.size = job.Size
-				}
-				if job.Quality != "" {
-					jobArgs.quality = job.Quality
-				}
-				if job.N != 0 {
-					jobArgs.n = job.N
-				}
-				data, err := generate(strings.TrimSpace(job.Prompt), job.Out, jobArgs)
-				results[index] = result{Index: index + 1, OK: err == nil, Data: data}
-				if err != nil {
-					results[index].Error = err.Error()
-					mu.Lock()
-					failed = true
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-	for index := range jobs {
-		mu.Lock()
-		stop := failFast && failed
-		mu.Unlock()
-		if stop {
-			break
-		}
-		queue <- index
-	}
-	close(queue)
-	wg.Wait()
-	succeeded, failures := 0, 0
+	results := executeBatch(plans, concurrency, failFast)
+	succeeded, failures, skipped := 0, 0, 0
 	for _, item := range results {
-		if item.Index == 0 {
-			continue
-		}
-		if item.OK {
+		switch {
+		case item.Skipped:
+			skipped++
+		case item.OK:
 			succeeded++
-		} else {
+		default:
 			failures++
 		}
 	}
-	printJSON(map[string]any{"jobs": results, "succeeded": succeeded, "failed": failures})
+	printJSON(map[string]any{"jobs": results, "succeeded": succeeded, "failed": failures, "skipped": skipped})
 	if failures > 0 {
 		return errors.New("one or more batch jobs failed")
 	}

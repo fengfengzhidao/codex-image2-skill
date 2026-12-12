@@ -19,10 +19,10 @@ import (
 func TestNewDefaultAddress(t *testing.T) {
 	s := testStore(t)
 	value, err := s.Resolve(false)
-	if err != nil || value.APIURL != "https://apinebula.ai/v1" {
+	if err != nil || value.APIURL != "https://apinebula.cc/v1" {
 		t.Fatal("wrong first-run default", value.APIURL, err)
 	}
-	if endpoint(defaultAPIURL, "generations") != "https://apinebula.ai/v1/images/generations" {
+	if endpoint(defaultAPIURL, "generations") != "https://apinebula.cc/v1/images/generations" {
 		t.Fatal("duplicated API version")
 	}
 }
@@ -141,7 +141,7 @@ func TestListedModelReachesGenerationEditAndBatch(t *testing.T) {
 				t.Setenv("USERPROFILE", t.TempDir())
 			}
 			var probes, images atomic.Int32
-			image := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n"))
+			image := base64.StdEncoding.EncodeToString(testPNG(t))
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "GET" && r.URL.Path == "/v1/models" {
 					probes.Add(1)

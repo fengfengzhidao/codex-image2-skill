@@ -95,7 +95,7 @@ func fetchModelList(ctx context.Context, base, key string, timeout time.Duration
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := diagnosticClient(timeout).Do(req)
+	resp, err := noRedirectClient(timeout).Do(req)
 	if err != nil {
 		return nil, 0, err
 	}

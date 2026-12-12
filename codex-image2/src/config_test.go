@@ -275,7 +275,7 @@ func TestDiagnosticsRedirectAndModelVisibility(t *testing.T) {
 
 func TestPaidImageDiagnosticOneRequest(t *testing.T) {
 	calls := 0
-	image := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n"))
+	image := base64.StdEncoding.EncodeToString(testPNG(t))
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && r.URL.Path == "/v1/models" {
 			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-image-2.5"}]}`)
@@ -317,7 +317,8 @@ func TestGenerationEditAndBatchUseSavedConfiguration(t *testing.T) {
 	t.Setenv("CODEX_API_URL", "https://obsolete.example")
 	t.Setenv("CODEX_API_KEY", "obsolete-environment-key")
 	calls := 0
-	image := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n"))
+	pngBytes := testPNG(t)
+	image := base64.StdEncoding.EncodeToString(pngBytes)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && r.URL.Path == "/v1/models" {
 			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-image-2.5"}]}`)
@@ -354,7 +355,7 @@ func TestGenerationEditAndBatchUseSavedConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := filepath.Join(t.TempDir(), "input.png")
-	_ = os.WriteFile(input, []byte("\x89PNG\r\n\x1a\n"), 0600)
+	_ = os.WriteFile(input, pngBytes, 0600)
 	if _, err := edit("edit-test", []string{input}, "", "edited.png", args); err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +366,7 @@ func TestGenerationEditAndBatchUseSavedConfiguration(t *testing.T) {
 	}
 	for _, name := range []string{"generated.png", "edited.png", "batch.png"} {
 		data, err := os.ReadFile(filepath.Join(outDir, name))
-		if err != nil || string(data) != "\x89PNG\r\n\x1a\n" {
+		if err != nil || !bytes.Equal(data, pngBytes) {
 			t.Fatal("missing or changed image", name, err)
 		}
 	}

@@ -104,18 +104,19 @@ Read [references/batch-format.md](references/batch-format.md) before preparing a
 ## Configuration and safety
 
 - Let the CLI read credentials. Never inspect credential files or credential-store contents yourself, or copy keys into project files, prompts, logs, or responses. The configuration page may save keys only through the CLI's platform credential backend.
-- Legacy `CODEX_API_URL` and `CODEX_API_KEY` remain supported when no local configuration exists; their URL defaults to `https://apinebula.ai/v1`. Recommend the local setup page to new users. Existing saved URLs are preserved.
+- Legacy `CODEX_API_URL` and `CODEX_API_KEY` remain supported when no local configuration exists; their URL defaults to `https://apinebula.cc/v1`. Recommend the local setup page to new users. Existing saved URLs are preserved.
 - Default to `--model auto` (or omit the flag), size `1024x1024`, and quality `auto`. The CLI checks the configured service's model list and prefers `gpt-image-2.5`, then `gpt-image-2`, then the first other `gpt-image` family model in lexicographic ID order. A service listing only `gpt-image-2.6` uses that model. When discovery fails or lists no family model, the CLI calls `gpt-image-2` directly. Each batch shares discovery per service/credential pair.
 - Respect an explicitly requested model using `--model <name>` or a batch row's `model`; do not add `--model gpt-image-2` by habit, as that overrides automatic preference. Report the actual model from the CLI result.
 - Dry runs never query model availability; `model_selection: auto` indicates automatic discovery was skipped, and their example payload uses `gpt-image-2`.
-- Use `--dry-run` to validate a request without network access or requiring a key.
+- Use `--dry-run` once to validate a request without network access or requiring a key. Use named options only. For values beginning with a dash use `--prompt=...` or a prompt file.
 - Save project-bound assets inside the current project. The CLI default is `output/imagegen/`.
 - Do not overwrite files unless the user explicitly authorizes it and `--force` is passed.
 - Native transparent output is not guaranteed. Do not promise it or silently switch tools.
 
 ## Failure handling
 
-- The CLI retries network timeouts and HTTP 429/500/502/503/504/524 failures with bounded backoff.
-- On repeated timeout, suggest `--quality low`, a square size, fewer concurrent jobs, or a later retry.
+- Each generation or edit defaults to one image request. On timeout, HTTP 524, or uncertain completion, ask the user to check provider history before resubmitting. Retrying can incur duplicate charges.
+- Only increase `--max-attempts` when the user accepts retry costs. It counts the initial request. Retries apply to network failures and HTTP 429/500/502/503/504/524 with bounded backoff.
+- On timeout, suggest `--quality low`, a square size or fewer concurrent jobs.
 - Do not retry authentication, validation, or other ordinary 4xx errors.
 - Never expose an Authorization header or full key when reporting errors.
